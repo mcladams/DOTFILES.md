@@ -226,3 +226,5 @@ find_index ()
     done;
     return 1
 }
+
+#alias gemini='node /home/mike/src/mcladams/gemini-cli/scripts/start.js'

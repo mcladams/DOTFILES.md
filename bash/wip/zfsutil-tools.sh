@@ -1,13 +1,42 @@
 #!/usr/bin/env bash
 
+# ==============================================================================
+# GLOBAL UTILITY: Function-Aware Usage and Error Handler
+# ==============================================================================
+usage() {
+    local error_msg="$1"
+
+    # ${FUNCNAME[1]} retrieves the name of the function that CALLED usage()
+    # If called from the main script outside a function, it falls back to 'main'
+    local caller_name="${FUNCNAME[1]:-main}"
+
+    # Inject the dynamic caller name if the help text is missing
+    local help_text="${SCRIPT_USAGE_TEXT:-Usage: $caller_name [options]}"
+
+    if [[ -n "$error_msg" ]]; then
+        # Displays the exact function where the validation failed
+        echo -e "\033[0;31mError in [$caller_name]: $error_msg\033[0m" >&2
+        echo "" >&2
+    fi
+
+    echo "$help_text" >&2
+
+    if [[ -n "$error_msg" ]]; then
+        return 1
+    else
+        return 0
+    fi
+}
+
+
 ################################################################################
 # Environmental variables default values                                       #
 ################################################################################
 
 # Remember "0" = true
 REMOVE_EMPTY_DIRS="0" #true: check mountpoint for empty directories & remove
-FORCE_CANMOUNT="1" #false
-FORCE_OVERLAY="0" #true
+FORCE_MOUNT="1" #false
+OVERLAY_MOUNT="0" #true
 
 # Not implemented yet
 #CHECK_MOUNT_USED="1" #false
@@ -20,7 +49,7 @@ FORCE_OVERLAY="0" #true
 
 _empty_dir ()
 {
-    local target="${1:?Error: missing directory path}"
+0    local target="${1:?Error: missing directory path}"
     [[ -d "$target" && -r "$target" ]] || return 1
     # Returns 0 if empty, 1 if populated (no command substitution subshell needed)
     find "$target" -mindepth 1 -maxdepth 1 -exec false {} + -quit 2>/dev/null
@@ -48,6 +77,12 @@ _zfs_filesystem ()
     local dataset="${1:?Error: missing ZFS dataset name}"
     # Restricted strictly to ZFS filesystems (excludes zvols and snapshots)
     zfs list -H -t filesystem -o name "$dataset" &>/dev/null
+}
+
+_mount_legacy ()
+{
+    local dataset="${1:?Error: missing ZFS dataset name}"
+    [[ "$(zfs get -H -o value mountpoint "$dataset" 2>/dev/null)" == "legacy" ]]
 }
 
 _canmount_off ()
@@ -119,10 +154,12 @@ clean_mps ()
 {
     local mp
     for mp in "$@"; do
-        [[ -d "$mp" ]] && [[ _empty_dirtree "$mp" ]]; then
-            if ! find "$mp" -mindepth 1 ! -type d -print -quit | grep -q .; then
-                sudo rm -r "$mp"
-            fi
+        # 1. Verify directory exists
+        # 2. Verify nothing is mounted there (!_dev_mounted)
+        # 3. Verify tree contains only directories (_empty_dirtree)
+        # 4. Delete bottom-up strictly as empty directories
+        if [[ -d "$mp" ]] && ! _dev_mounted "$mp" && _empty_dirtree "$mp"; then
+            sudo find "$mp" -depth -type d -empty -delete
         fi
     done
 }
@@ -136,71 +173,77 @@ clean_mps ()
 # overlay=off; openZFS changed the default to overlay=on like other linux mount fns
 # in v 2.1.0. I need to consider changign my datasets behaviour.
 
-_zm ()
+_zfs_mount_simple ()
 {
     local ds="$1" mp="$2"
-    [ $REMOVE_EMPTY_DIRS ] && _clean_mps "$mp"
+    [ $REMOVE_EMPTY_DIRS ] && clean_mps "$mp"
     sudo mkdir -p "$mp"
-    sudo mount -t zfs -o zfsutil "$ds" "$mp"
+    _mount_legacy "$ds" && sudo mount -t zfs "$ds" "$mp" || \
+      sudo mount -t zfs -o zfsutil "$ds" "$mp"
 }
 
-
-_zmount ()
-# Atomic mount function: mounts one dataset to one mountpoint with zfsutil
+_zfs_mount_force ()
+# mount one dataset to one directory respecting canmount off
 {
     local ds="$1" mp="$2"
-
-    if [[ -d "$mp" ]] && [[ -z "$(find "$mp" -type f)" ]]; then
-        sudo rm -r "$mp"
-    fi
-    sudo mkdir -p "$mp"
-
-    if [[ $(zfs list -Ho canmount "$ds") != "off" || -n "$FORCE_MOUNT" ]]; then
-        sudo mount -t zfs -o zfsutil "$ds" "$mp"
-    fi
+    if _canmount_off "$ds" && [ ! "$FORCE_MOUNT" ]; then
+        echo "Skipping $ds: canmount=off" >&2
+        return 0
+    _zfs_mount_simple "$ds" "$mp"
 }
 
-overlay_zmount ()
+_zfs_mount_overlay ()
 {
     local ds="$1" mp="$2"
-    if [[ $(zfs list -Ho overlay "$ds") == "off" ]]; then
-        sudo zfs set overlay=on "$ds"
-        zmount "$ds" "$mp"
-        sudo zfs set overlay=off "$ds"
-        return
+    if _overlay_off $ds; then
+        if [ $MOUNT_OVERLAY ]; then
+            # unlike zfs mount command, mount -o zfsutil doesnot have overlay mount option
+            sudo zfs set overlay=on "$ds"
+            _zfs_mount_force "$ds" "$mp"
+            sudo zfs set overlay=off "$ds"
+        else
+            # test for and prevent error with non-empty dir tree
+            if $_empty_dirtree "$mp" && [ $REMOVE_EMTPY_DIRS ] || $_empty_dir "$mp"; then
+                _zfs_mount_force "$ds" "$mp"
+            else
+                echo "Not mounting $ds on non-empty directory tree $mp" >&2
+                return 0
+            fi
+        fi
+    else # overlay is on and we don't need to test for empty dirs
+        _zfs_mount_force "$ds" "$mp"
     fi
-    zmount "$ds" "$mp"
 }
 
-zunmount ()
-{
+zunmount() {
     local arg mountpoint
     local failed=()
 
     for arg in "$@"; do
+        # Extract all current mounts for the target dataset or path in reverse order
         while read -r mountpoint; do
-            if sudo umount "$mountpoint"; then
+            if sudo umount "$mountpoint" 2>/dev/null; then
                 sudo rmdir -p --ignore-fail-on-non-empty "$mountpoint" 2>/dev/null || true
             else
                 failed+=("$mountpoint")
             fi
-        done < <(awk -v target="$arg" '$1 == target || $2 == target { print $2 }' /proc/mounts)
+        done < <(awk -v target="$arg" '$1 == target || $2 == target { print $2 }' /proc/mounts | tac)
     done
 
-    if [[ ${#failed[@]} -ne 0 ]]; then
-        echo
-        echo "The following failed to unmount:"
+    if [[ ${#failed[@]} -gt 0 ]]; then
+        echo -e "\nThe following mount targets failed to unmount cleanly:"
         printf '  %s\n' "${failed[@]}"
-        read -r -n1 -p "Do you wish to lazy unmount these (Y/n)? " answer
+        read -r -n 1 -p "Execute lazy unmount (umount -l) on remaining targets? [y/N] " answer
         echo
-        if [[ $answer =~ [Yy] ]]; then
-            sudo umount -l "${failed[@]}"
+        if [[ "$answer" =~ ^[Yy]$ ]]; then
             for mountpoint in "${failed[@]}"; do
+                sudo umount -l "$mountpoint" && \
                 sudo rmdir -p --ignore-fail-on-non-empty "$mountpoint" 2>/dev/null || true
             done
         fi
     fi
 }
+
 
 zmount_recurse ()
 # Mount dataset and children recursively to given utility mountpoint
@@ -217,43 +260,19 @@ zmount_recurse ()
     set_mp=$(zfs list -Ho mountpoint "$dataset")
     for child_ds in $(zfs list -Ho name -r "$dataset"); do
         child_setmp=$(zfs list -Ho mountpoint "$child_ds")
-        zmount "$child_ds" "${util_mp}${child_setmp#$set_mp}"
+        _zfs_mount_overlay "$child_ds" "${util_mp}${child_setmp#$set_mp}"
     done
 }
 
-zmr ()
-# Recursively mount a dataset tree under an alternative root path
+zfs_BE_automount ()
+# Automount full ZFS boot environments ets recursively to determined automatic mountpoints
 {
-    local tomountr
-    local altroot="$2"
-    local dataset defmp altmp
-
-    tomountr=$(zfs list -Ho name -r "$1")
-    for dataset in $tomountr; do
-        if [[ "$(zfs list -Ho canmount "$dataset")" == "off" ]]; then
-            continue
-        fi
-        defmp="$(zfs list -Ho mountpoint "$dataset")"
-        altmp="${altroot}${defmp}"
-        sudo mkdir -p "$altmp"
-        sudo mount -t zfs -o zfsutil "$dataset" "$altmp"
-    done
-}
-
-zma ()
-# Automount ZFS datasets recursively to determined alternative mountpoints
-{
-    local automountr ds mp dsname defaltroot
-    automountr=$(zfs list -Ho name -r "$@" | sort | uniq)
-
-    for ds in $automountr; do
-        mp="$(zfs list -Ho mountpoint "$ds")"
-        if [[ "$mp" == "/" ]]; then
-            dsname="${ds##*/}"
-            defaltroot="/${dsname}"
-            echo "Mounting children of $ds under $defaltroot..."
-            zmr "$ds" "$defaltroot"
-        fi
+    local bootenvs auto_mp
+    bootenvs= $(get_getbootsets "$@")
+    for be in $bootenvs; do
+        auto_mp=$(systemd-escape "$be")
+        echo -e "Mounting zfs filesystem tree for $be at $auto_mp... "
+        zmount_recurse "$be" "$auto_mp" && echo "Done" || echo "An error occured"
     done
 }
 

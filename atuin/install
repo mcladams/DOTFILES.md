@@ -14,7 +14,7 @@ mapfile dirs < <(find $SCRIPT_DIR -type d -printf 'mkdir -p '"${CONFIG_DIR}"'/%P
 for foo in "${dirs[@]}"; do eval "$foo"; done
 
 # create links in config dir to dofiles
-mapfile commands < <(find $SCRIPT_DIR -type f ! -name install -printf 'ln -sf %p '"${CONFIG_DIR}"'/%P \n')
-for bar in "${commands[@]}"; do eval "$bar"; done
+mapfile commands < <(find $SCRIPT_DIR -type f ! -name install -printf 'ln -sf --backup=existing %p '"${CONFIG_DIR}"'/%P \n')
+for bar in "${commands[@]}"; do eval "$bar" && echo DONE: "$bar"; done
 
 unset foo bar

@@ -1,0 +1,38 @@
+#!/bin/bash
+#### install script for dotfiles symlinks to appropriate config directory
+
+set -eu -o pipefail
+
+if systemctl --user is-active --quiet rclone-drive && echo "rclone-gdrive service already active." && exit 0
+
+# evaluates the directory this script is placed in, even if the script is sourced from another script
+SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
+# Defaults are configdir is the last part of script dir
+CONFIG_DIR=$HOME/.config/${SCRIPT_DIR##*/}
+
+# create config subdirectories in case not exist
+mapfile dirs < <(find $SCRIPT_DIR -type d -printf 'mkdir -p '"${CONFIG_DIR}"'/%P \n')
+for foo in "${dirs[@]}"; do eval "$foo"; done
+
+# create links in config dir to dofiles
+mapfile commands < <(find $SCRIPT_DIR -type f ! -name install -printf 'ln -sf --backup=existing %p '"${CONFIG_DIR}"'/%P \n')
+for bar in "${commands[@]}"; do eval "$bar" && echo DONE: "$bar"; done
+
+unset foo bar
+
+#### systemd integration
+
+[ -d /home/userdirs ] && GDRIVE_DIR="/home/userdirs/googledrive" || GDRIVE_DIR="$HOME/googledrive"
+mkdir -p "$GDRIVE_DIR"
+
+ln -sf --backup=existing "${CONFIG_DIR}/rclone-drive.service" "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now rclone-drive
+
+if systemctl --user is-active --quiet rclone-drive; then
+    echo "✔ SUCCESS: Google Drive mounted at $mount_point"
+else
+    echo "✖ ERROR: Service failed. Check /tmp/rclone-gdrive-$UID.log" >&2
+    systemctl --user status rclone-drive --no-pager
+    exit 1
+fi

@@ -1,0 +1,11 @@
+virt-install \
+  --name windows-refs \
+  --memory 4096 \
+  --vcpus 4 \
+  --os-variant win2k22 \
+  --disk path=/mnt2/Iso/winserver23h2.iso,device=cdrom \
+  --disk path=/dev/sdX,bus=sata \
+  --disk size=30,bus=virtio \
+  --graphics vnc,listen=0.0.0.0 \
+  --network default,model=virtio \
+  --noautoconsole

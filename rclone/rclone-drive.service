@@ -10,15 +10,16 @@ Type=notify
 # --drive-use-trash     : Safety feature. Deleting in Linux moves files to Google Drive 'Bin' (recoverable for 30 days)
 # --no-modtime          : Performance boost. Skips checking modification times on every read
 # --log-file            : Logs errors to /tmp for debugging if mount fails
-ExecStart=/usr/bin/rclone mount gdrive: %h/GoogleDrive \
+ExecStart=/usr/bin/rclone mount gdrive: /home/userdirs/GoogleDrive \
     --vfs-cache-mode full \
     --drive-use-trash \
     --no-modtime \
-    --log-file /tmp/rclone.log
-
+    --log-file /tmp/rclone-gdrive-%u.log
+ 
 # Unmount cleanly on stop
-ExecStop=/bin/fusermount -u %h/GoogleDrive
+ExecStop=/bin/fusermount3 -u /home/userdirs/GoogleDrive
 Restart=on-failure
+REstartSec=10
 
 [Install]
 WantedBy=default.target

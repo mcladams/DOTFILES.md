@@ -1,0 +1,3 @@
+secret.env filter=git-crypt diff=git-crypt
+*.key filter=git-crypt diff=git-crypt
+rclone.conf filter=git-crypt diff=git-crypt

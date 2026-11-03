@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Check and install rclone via /etc/os-release detection
+if ! command -v rclone &> /dev/null; then
+    echo "Rclone not found. Detecting package manager..."
+    if [[ -r /etc/os-release ]]; then
+        # shellcheck source=/dev/null
+        source /etc/os-release
+        local distro="${ID:-} ${ID_LIKE:-}"
+        if [[ "$distro" =~ (arch|cachyos|omarchy) ]]; then
+            sudo pacman -S --needed --noconfirm rclone fuse3
+        elif [[ "$distro" =~ (debian|ubuntu) ]]; then
+            sudo apt-get update && sudo apt-get install -y rclone fuse3
+        elif [[ "$distro" =~ (fedora|nobara|almalinux|rhel) ]]; then
+            sudo dnf install -y rclone fuse3
+        else
+            echo "Error: Unsupported distribution ($ID). Install rclone manually." >&2
+            exit 1
+        fi
+    else
+        echo "Error: Cannot read /etc/os-release." >&2
+        exit 1
+    fi
+else
+    echo "✔ Rclone is already installed."
+fi
+
+# 2. Check if Config and 'gdrive:' remote exist
+if ! rclone listremotes 2>/dev/null | grep -q '^gdrive:$'; then
+    echo "⚠ Remote 'gdrive:' missing in rclone config! Run 'rclone config' first." >&2
+    exit 1
+fi
+
+local mount_point="/home/userdirs/GoogleDrive"
+local service_file="$HOME/.config/systemd/user/rclone-drive.service"
+local rclone_bin
+rclone_bin="$(command -v rclone)"
+local fuser_bin
+fuser_bin="$(command -v fusermount3 || command -v fusermount)"
+
+mkdir -p "$mount_point" "$(dirname "$service_file")"
+
+# 3. Create the systemd unit file
+cat <<EOF > "$service_file"
+[Unit]
+Description=RClone Mount (gdrive)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+ExecStart=${rclone_bin} mount gdrive: /home/userdirs/GoogleDrive \\
+--vfs-cache-mode full \\
+--drive-use-trash \\
+--no-modtime \\
+--log-file /tmp/rclone-gdrive-%u.log
+ExecStop=${fuser_bin} -u /home/userdirs/GoogleDrive
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+
+# 4. Enable and start
+systemctl --user daemon-reload
+systemctl --user enable --now rclone-drive
+
+if systemctl --user is-active --quiet rclone-drive; then
+    echo "✔ SUCCESS: Google Drive mounted at $mount_point"
+else
+    echo "✖ ERROR: Service failed. Check /tmp/rclone-gdrive-$UID.log" >&2
+    systemctl --user status rclone-drive --no-pager
+    exit 1
+fi
+}

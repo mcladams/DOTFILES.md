@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# find all "install" scripts in this dir tree and executes them
+
+set -eu -o pipefail
+
+# evaluates the directory this script is placed in, even if the script is sourced from another script
+SCRIPT_DIR=/home/mike/dotfiles
+
+for each in "./rclone/install
+./broot/install
+./git/install
+./zed.d/install
+./atuin/install
+./bash/install
+./nano/install"; do
+    eval "" && echo "COMPLETED "
+done
