@@ -1,14 +1,13 @@
-#!/usr/bin/env bash
-# Requires Bash 5.2+
-set -euo pipefail
+# ~/.bashrc.d/zfsutil-tools.bash: ZFS helpers, sourced into interactive shells (bash 5.x).
+# Never add 'set -e/-u/-o pipefail' here: it would apply to the interactive shell itself.
 
-# ANSI color codes
-readonly CLR_RESET=$'\e[0m'
-readonly CLR_BOLD=$'\e[1m'
-readonly CLR_CYAN=$'\e[36m'
-readonly CLR_GREEN=$'\e[32m'
-readonly CLR_YELLOW=$'\e[33m'
-readonly CLR_RED=$'\e[31m'
+# ANSI color codes (not readonly, so re-sourcing ~/.bashrc does not fail)
+CLR_RESET=$'\e[0m'
+CLR_BOLD=$'\e[1m'
+CLR_CYAN=$'\e[36m'
+CLR_GREEN=$'\e[32m'
+CLR_YELLOW=$'\e[33m'
+CLR_RED=$'\e[31m'
 
 
 log_info()    { printf "${CLR_CYAN}[INFO]${CLR_RESET} %s\n" "$*"; }
@@ -67,7 +66,7 @@ OVERLAY_MOUNT="0" #true
 
 _empty_dir ()
 {
-0    local target="${1:?Error: missing directory path}"
+    local target="${1:?Error: missing directory path}"
     [[ -d "$target" && -r "$target" ]] || return 1
     # Returns 0 if empty, 1 if populated (no command substitution subshell needed)
     find "$target" -mindepth 1 -maxdepth 1 -exec false {} + -quit 2>/dev/null
@@ -126,10 +125,9 @@ get_first_children ()
     zfs list -Ho name -d 1  $1 | awk -v parent=$1 '$1 != parent'
 }
 
-# Audit - boot environments are families of clones from a common parent distro
-....,,,,,,,,,,,,,,,,,,,,,,,,,,,,,d as children of a common Boot Environment should have mountpoint=/
-# e.g boot environment arch ha
-#   for inheritence and canmount=off. Chechk that properties are inheriting
+# Audit - boot environments are families of clones from a common parent distro,
+# children of a common boot environment should have mountpoint=/ for inheritance
+# and canmount=off. Check that properties are inheriting.
 
 get_second_children ()
 {
@@ -179,7 +177,7 @@ clean_mp ()
     # 3. Verify tree contains only directories (_empty_dirtree)
     # 4. Delete bottom-up strictly as empty directories
 
-    if [[ "$1" == "-q" || "$"1 == "--quiet"]]; then
+    if [[ "$1" == "-q" || "$1" == "--quiet" ]]; then
         mp="$2"
         if [[ -d "$mp" ]] && ! _dev_mounted "$mp" && _empty_dirtree "$mp"; then
             sudo find "$mp" -depth -type d -empty -delete
@@ -228,7 +226,7 @@ _zfsutil_mount ()
     mp_zfsset= $(zfs list -Ho mountpoint $ds)
     [[ $mp_zfsset == legacy ]] && local legacy_mount="yes" && MOUNTZFS="sudo mount -t zfs -o legacy" || MOUNTZFS="sudo mount -t zfs -o zfsutil"
     [[ $mp_zfsset == none ]] && [[ -z $FORCE_MOUNT_NONE ]] && "Not mounting $ds: mountpoint=none, override with FORCE_MOUNT" && return 1
-    _canmount_off $ds && [ -z $FORCE_CANMOUNT_OFF ]] && "Not mounting $ds: overlay off and $mp not empty. Override with FORCE_MOUNT" && return 1
+    _canmount_off $ds && [[ -z $FORCE_CANMOUNT_OFF ]] && "Not mounting $ds: overlay off and $mp not empty. Override with FORCE_MOUNT" && return 1
 
     # do the mount finally                                                                                                                                 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn,            ,n                                                                                                                          
     sudo mkdir -p "$mp"
