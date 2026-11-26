@@ -149,23 +149,49 @@ _bootsets ()
     mapfile -t bootsets < <(get_bootsets "$@")
 }
 
-_uniq_zfsuserprops () 
-# warning slow function. enumerates all zfs properties of all datasets if scope not restricted
+_zfs_scope_args ()
+# usage: _zfs_scope_args <type_array_name> <rest_array_name> [-t type[,type]] [-r] [-d depth] [--] [dataset...]
 {
-    if [ "$1" = "-t" ]; then
-        local ztype="$1 $2"
-        shift 2
-    else
-        ztype="-t filesystem"
-    fi
-    zfs get -H "$ztype" all "$@" | grep --color=auto -Po '^\S+\t\K[\w.-]+:[\w.-]+' | sort | uniq
+    local -n __zsa_type="$1" __zsa_rest="$2"
+    shift 2
+    __zsa_type=(-t all)
+    __zsa_rest=()
+    while (( $# )); do
+        case "$1" in
+            -t|-d)
+                [[ -n "${2:-}" ]] || { echo "${FUNCNAME[1]}: $1 needs an argument" >&2; return 2; }
+                if [[ "$1" == "-t" ]]; then __zsa_type=(-t "$2"); else __zsa_rest+=(-d "$2"); fi
+                shift 2 ;;
+            -r) __zsa_rest+=(-r); shift ;;
+            --) shift; __zsa_rest+=("$@"); break ;;
+            -*) echo "${FUNCNAME[1]}: unsupported option '$1' (use -t, -r, -d)" >&2; return 2 ;;
+            *)  __zsa_rest+=("$1"); shift ;;
+        esac
+    done
+}
+
+_uniq_zfsuserprops ()
+# usage: _uniq_zfsuserprops [-t type[,type]] [-r] [-d depth] [dataset...]  (default -t all; slow if unscoped)
+{
+    local -a ztype=() zrest=()
+    local out
+    _zfs_scope_args ztype zrest "$@" || return
+    # Only locally set, received or inherited values: user properties never have a default source.
+    out=$(zfs get -H -p -o property -s local,received,inherited "${ztype[@]}" all "${zrest[@]}") || return
+    [[ -n "$out" ]] || return 0
+    grep -F ':' <<<"$out" | sort -u
+    return 0
 }
 
 zls_userprops ()
-# warning slow function. enumerates all zfs properties of all datasets if scope not restricted
+# usage: zls_userprops [-t type[,type]] [-r] [-d depth] [dataset...]  (zfs list plus a column per user property)
 {
-    local _uniq_userprops=$(_uniq_zfsuserprops "$@")
-    zfs list -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint,$(paste -sd, "$_uniq_userprops")  "$@"
+    local -a ztype=() zrest=()
+    local props cols="name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint"
+    _zfs_scope_args ztype zrest "$@" || return
+    props=$(_uniq_zfsuserprops "${ztype[@]}" "${zrest[@]}") || return
+    [[ -n "$props" ]] && cols+=",$(paste -sd, <<<"$props")"
+    zfs list "${ztype[@]}" -o "$cols" "${zrest[@]}"
 }
 
 clean_mp ()
