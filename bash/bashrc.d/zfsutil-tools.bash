@@ -447,33 +447,74 @@ zfs_mount_tree ()
     return "$rc"
 }
 
-zunmount() {
-    local arg mountpoint
-    local failed=()
-
-    for arg in "$@"; do
-        # Extract all current mounts for the target dataset or path in reverse order
-        while read -r mountpoint; do
-            if sudo umount "$mountpoint" 2>/dev/null; then
-                sudo rmdir -p --ignore-fail-on-non-empty "$mountpoint" 2>/dev/null || true
-            else
-                failed+=("$mountpoint")
-            fi
-        done < <(awk -v target="$arg" '$1 == target || $2 == target { print $2 }' /proc/mounts | tac)
+zunmount ()
+# usage: zunmount [-c] <dataset|mountpoint>...  (unmounts every mount of each, submounts first; -c rmdir emptied mountpoints)
+# Anything mounted below the target (including non-ZFS mounts) is unmounted too. Refuses '/'.
+{
+    local OPTIND opt clean=0
+    while getopts ":c" opt; do
+        case "$opt" in
+            c) clean=1 ;;
+            *) echo "usage: zunmount [-c] <dataset|mountpoint>..." >&2; return 2 ;;
+        esac
     done
+    shift $((OPTIND - 1))
+    (( $# )) || { echo "usage: zunmount [-c] <dataset|mountpoint>..." >&2; return 2; }
 
-    if [[ ${#failed[@]} -gt 0 ]]; then
-        echo -e "\nThe following mount targets failed to unmount cleanly:"
-        printf '  %s\n' "${failed[@]}"
-        read -r -n 1 -p "Execute lazy unmount (umount -l) on remaining targets? [y/N] " answer
+    local arg t top found rc=0 answer
+    local -a tops=() all=() order=() failed=()
+    local -A seen=()
+    for arg in "$@"; do
+        found=0
+        while IFS= read -r t; do
+            [[ -n "$t" ]] || continue
+            printf -v t '%b' "$t"           # findmnt -r escapes blanks as \x20
+            found=1
+            if [[ "$t" == "/" ]]; then
+                echo "zunmount: refusing to unmount '/' (from $arg)" >&2
+                rc=1; continue
+            fi
+            [[ -n "${seen[$t]+set}" ]] || { seen[$t]=1; tops+=("$t"); }
+        done < <(findmnt -rn -o TARGET -S "$arg" 2>/dev/null; [[ -d "$arg" ]] && findmnt -rn -o TARGET -M "$arg" 2>/dev/null)
+        (( found )) || { echo "zunmount: $arg: not mounted" >&2; rc=1; }
+    done
+    (( ${#tops[@]} )) || return "$rc"
+
+    # Every mount at or below a top, stacked mounts included, deepest path first.
+    while IFS= read -r t; do
+        printf -v t '%b' "$t"
+        for top in "${tops[@]}"; do
+            if [[ "$t" == "$top" || "$t" == "$top"/* ]]; then all+=("$t"); break; fi
+        done
+    done < <(findmnt -rn -o TARGET)
+    mapfile -t order < <(printf '%s\n' "${all[@]}" | LC_ALL=C sort -r)
+
+    for t in "${order[@]}"; do
+        if sudo umount -- "$t"; then
+            if (( clean )) && ! _dev_mounted "$t" && _empty_dir "$t"; then
+                sudo rmdir -- "$t"
+            fi
+        else
+            failed+=("$t")
+        fi
+    done
+    (( ${#failed[@]} )) || return "$rc"
+
+    printf 'zunmount: failed to unmount:\n' >&2
+    printf '  %s\n' "${failed[@]}" >&2
+    if [[ -t 0 ]]; then
+        read -r -n 1 -p "Lazy unmount (umount -l) the remaining targets? [y/N] " answer
         echo
-        if [[ "$answer" =~ ^[Yy]$ ]]; then
-            for mountpoint in "${failed[@]}"; do
-                sudo umount -l "$mountpoint" && \
-                sudo rmdir -p --ignore-fail-on-non-empty "$mountpoint" 2>/dev/null || true
+        if [[ "$answer" == [Yy] ]]; then
+            failed=()
+            for t in "${order[@]}"; do
+                _dev_mounted "$t" || continue
+                sudo umount -l -- "$t" || failed+=("$t")
             done
+            (( ${#failed[@]} )) || return "$rc"
         fi
     fi
+    return 1
 }
 
 
