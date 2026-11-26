@@ -578,26 +578,39 @@ zcheck_canmountoff ()
 }
 
 
-check_dupedmounts() {
-    local numdupes dupedmount sets=0
-    local target_list
-
-    target_list=$(awk '{ print $2 }' /proc/mounts | sort | uniq -c -d)
-    [[ -z "$target_list" ]] && { echo "No duplicate mountpoints found."; return 0; }
-
-    while read -r numdupes dupedmount; do
-        (( sets++ ))
-        echo -e "\nDuplicate mountpoint: $dupedmount ($numdupes instances)"
-        grep " $dupedmount " /proc/mounts
-
-        read -r -n 1 -p "Remove all but the first mounted instance above? [y/N] " answer </dev/tty
-        echo
-        if [[ "$answer" =~ ^[Yy]$ ]]; then
-            # Unmount from topmost down, leaving the baseline mount intact
-            for (( count=1; count<numdupes; count++ )); do
-                sudo umount "$dupedmount" || break
-            done
+check_dupedmounts ()
+# usage: check_dupedmounts [mountpoint...]  (find stacked mounts, offer to remove all but the first; default: all)
+# An autofs mount with one mount on top (e.g. binfmt_misc) is normal and is not reported.
+{
+    local t fstype n answer count found=0 rc=0
+    local -A num=() first_fs=() want=()
+    local -a order=()
+    for t in "$@"; do want[$(realpath -m -- "$t")]=1; done
+    while IFS=" " read -r t _ fstype; do
+        printf -v t '%b' "$t"
+        (( $# )) && [[ -z "${want[$t]+set}" ]] && continue
+        if [[ -z "${num[$t]+set}" ]]; then
+            order+=("$t"); num[$t]=0; first_fs[$t]="$fstype"
         fi
-    done <<< "$target_list"
-}
+        num[$t]=$(( num[$t] + 1 ))
+    done < <(findmnt -rn -o TARGET,SOURCE,FSTYPE)
 
+    for t in "${order[@]}"; do
+        n="${num[$t]}"
+        (( n > 1 )) || continue
+        [[ "${first_fs[$t]}" == "autofs" && n -eq 2 ]] && continue
+        found=1
+        printf '\nDuplicate mountpoint: %s (%d instances)\n' "$t" "$n"
+        findmnt -M "$t" -o SOURCE,FSTYPE,OPTIONS
+        [[ -t 0 ]] || continue
+        read -r -n 1 -p "Remove all but the first mounted instance above? [y/N] " answer
+        echo
+        [[ "$answer" == [Yy] ]] || continue
+        # Each umount removes the topmost instance, leaving the first one.
+        for (( count = 1; count < n; count++ )); do
+            sudo umount -- "$t" || { rc=1; break; }
+        done
+    done
+    (( found )) || echo "No duplicate mountpoints found."
+    return "$rc"
+}
