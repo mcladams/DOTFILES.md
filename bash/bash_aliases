@@ -11,15 +11,17 @@ alias flist='declare -F | cut -d" " -f3 | grep -Ev "^_"'
 alias fdef='declare -f'
 
 lsiommu() {
-    shopt -s nullglob
     local g d
-    for g in $(find /sys/kernel/iommu_groups/* -maxdepth 0 -type d 2>/dev/null | sort -V); do
+    local -a groups=()
+    mapfile -t groups < <(find /sys/kernel/iommu_groups -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V)
+    (( ${#groups[@]} )) || { echo "lsiommu: no IOMMU groups (IOMMU disabled?)" >&2; return 1; }
+    for g in "${groups[@]}"; do
         echo "IOMMU Group ${g##*/}:"
         for d in "$g"/devices/*; do
-            echo -e "\t$(lspci -nns "${d##*/}")"
+            [[ -e "$d" ]] || continue
+            printf '\t%s\n' "$(lspci -nns "${d##*/}")"
         done
     done
-    shopt -u nullglob
 }
 
 #### Safe Filename Space-to-Underscore Renamer ####
@@ -69,18 +71,19 @@ alias rs_up='rsync_update'
 
 # Destructive mirror (--delete): requires -f/--force or -n/--dry-run, or prompts y/n
 rsync_mirror() {
-    if [[ $# -lt 2 ]]; then
-        echo "Usage: rsync_mirror [-n|--dry-run] [-f|--force] <src>... <dest>" >&2
-        return 1
-    fi
-    local force=0 dry_run=0 args=()
+    local force=0 dry_run=0 arg paths=0 args=()
     for arg in "$@"; do
         case "$arg" in
             -f|--force) force=1 ;;
             -n|--dry-run|--no-action) dry_run=1; args+=("--dry-run") ;;
-            *) args+=("$arg") ;;
+            -*) args+=("$arg") ;;
+            *) args+=("$arg"); (( paths++ )) ;;
         esac
     done
+    if (( paths < 2 )); then
+        echo "Usage: rsync_mirror [-n|--dry-run] [-f|--force] [rsync options] <src>... <dest>" >&2
+        return 1
+    fi
 
     if (( ! force && ! dry_run )); then
         read -r -p "rsync_mirror will DELETE extraneous files in destination. Proceed? [y/N] " reply
@@ -99,7 +102,7 @@ rsync_system() {
         "/boot/efi/*" "/cdrom" "/dev/*" "/efi/*" "/lost+found"
         "/media/*" "/mnt/*" "/proc/*" "/run/*" "/sys/*" "/target" "/tmp/*"
     )
-    local exclude_flags=()
+    local ex exclude_flags=()
     for ex in "${excludes[@]}"; do exclude_flags+=("--exclude=$ex"); done
 
     echo "Excluding: ${excludes[*]}"
@@ -140,8 +143,11 @@ is_zfs_dataset() {
 alias zls='zfs list -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint'
 
 zlsm() {
-    zfs list -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint "$@" \
-        | awk 'NR==1 || $(NF-1)=="yes"'
+    # Filter on the scripted (-H, tab-separated) output, then align; mountpoints may contain blanks.
+    local out
+    out=$(zfs list -H -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint "$@") || return
+    { printf 'NAME\tUSED\tREFER\tUSEDSNAP\tOVERLAY\tCANMOUNT\tMOUNTED\tMOUNTPOINT\n'
+      awk -F'\t' '$7 == "yes"' <<<"$out"; } | column -t -s $'\t'
 }
 
 alias zsnap_large='zfs list -o used,name -t snapshot | sort -h | tail'
