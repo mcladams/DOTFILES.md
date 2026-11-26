@@ -1,31 +1,22 @@
-# ~/.profile: executed by the command interpreter for login shells.
-# This file is not read by bash(1), if ~/.bash_profile or ~/.bash_login
-# exists.
-# see /usr/share/doc/bash/examples/startup-files for examples.
-# the files are located in the bash-doc package.
+# ~/dotfiles/profile: executed by the command interpreter for login shells.
+# Note: Ensure ~/.bash_profile does not exist (or symlink it here) on Arch/Fedora.
 
-# the default umask is set in /etc/profile; for setting the umask
-# for ssh logins, install and configure the libpam-umask package.
-#umask 022
+export EDITOR="${EDITOR:-nano}"
+export LESS="-XR"
 
-# if running bash
-if [ -n "$BASH_VERSION" ]; then
-    # include .bashrc if it exists
-    if [ -f "$HOME/.bashrc" ]; then
-	. "$HOME/.bashrc"
+# 1. Build PATH first so ~/.bashrc can find user-installed binaries
+for dir in "$HOME/.local/bin" "$HOME/bin" "$HOME/.atuin/bin" "$HOME/.cargo/bin" "$HOME/.local/share/pnpm"; do
+    if [[ -d "$dir" && ":$PATH:" != *":$dir:"* ]]; then
+        PATH="$dir:$PATH"
     fi
+done
+unset dir
+export PATH
+
+# 2. Source Atuin environment if present
+[[ -r "$HOME/.atuin/bin/env" ]] && . "$HOME/.atuin/bin/env"
+
+# 3. If running bash interactively, include .bashrc
+if [[ -n "${BASH_VERSION:-}" && -r "$HOME/.bashrc" ]]; then
+    . "$HOME/.bashrc"
 fi
-
-# set PATH so it includes user's private bin if it exists
-if [ -d "$HOME/bin" ] ; then
-    PATH="$HOME/bin:$PATH"
-fi
-
-# set PATH so it includes user's private bin if it exists
-if [ -d "$HOME/.local/bin" ] ; then
-    PATH="$HOME/.local/bin:$PATH"
-fi
-
-export EDITOR=nano
-
-. "$HOME/.atuin/bin/env"

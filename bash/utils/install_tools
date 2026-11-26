@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Requires Bash 5.2+
+# bash utils install_tools - select from menu of toolchain and application installers
+v# Requires Bash 5.2+
+
 set -euo pipefail
 
 # ANSI color codes
@@ -11,7 +13,7 @@ readonly CLR_YELLOW=$'\e[33m'
 readonly CLR_RED=$'\e[31m'
 
 # Ensure core user binary paths are visible during execution
-export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.local/share/fnm:${HOME}/.gvm/bin:${PATH}"
+export PATH="${HOME}/.local/bin:${HOME}/.atuin/bin:${HOME}/.cargo/bin:${HOME}/.local/share/pnpm:${HOME}/.local/share/fnm:${HOME}/.gvm/bin:${PATH}"
 
 log_info()    { printf "${CLR_CYAN}[INFO]${CLR_RESET} %s\n" "$*"; }
 log_success() { printf "${CLR_GREEN}[OK]${CLR_RESET} %s\n" "$*"; }
@@ -37,10 +39,15 @@ declare -A TOOLS=(
     [gvm]="Go Version Manager (gvm)|gvm|curl -s -S -L https://raw.githubusercontent.com/moovweb/gvm/master/binscripts/gvm-installer | bash"
     [docker]="Docker Engine|docker|curl -fsSL https://get.docker.com | sh"
     [agy]="Google Antigravity CLI|agy|curl -fsSL https://antigravity.google/install.sh | bash"
+    [zed-editor]="Zed Editor|zed|curl -f https://zed.dev/install.sh | sh"
+    [atuin]="Atuin Shell History|atuin|curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh | sh"
+    [omp]="Omp (Oh-my-pi)|omp|curl -fsSL https://omp.sh/install | sh"
+    [claude-code]="Claude Code CLI|claude|curl -fsSL https://claude.ai/install.sh | bash"
+    [chezmoi]="chezmoi Dotfile Manager|chezmoi|sh -c \"\$(curl -fsLS get.chezmoi.io)\" -- -b \"\$HOME/.local/bin\""
 )
 
 # Deterministic order for menus
-ORDERED_KEYS=(rustup uv fnm pnpm mise deno gvm docker agy)
+ORDERED_KEYS=(rustup uv fnm pnpm mise deno gvm docker agy zed-editor atuin omp claude-code chezmoi)
 
 install_tool() {
     local key="$1"
@@ -51,7 +58,6 @@ install_tool() {
 
     IFS='|' read -r name bin_check cmd <<< "${TOOLS[$key]}"
 
-    # GVM stores its entrypoint as a shell function in ~/.gvm/scripts/gvm rather than a standard binary
     if [[ "$key" == "gvm" && -d "${HOME}/.gvm" ]] || command -v "$bin_check" &> /dev/null; then
         log_warn "$name ($bin_check) is already installed. Skipping."
         return 0
@@ -60,7 +66,6 @@ install_tool() {
     log_info "Installing $name..."
     if eval "$cmd"; then
         log_success "$name installed successfully."
-        # Source fnm or local bins directly if needed downstream
         if [[ "$key" == "fnm" ]] && command -v fnm &> /dev/null; then
             eval "$(fnm env)"
             fnm install --lts || true
@@ -73,7 +78,6 @@ install_tool() {
 
 run_interactive() {
     printf "%sModern Linux Toolchain Installer%s\n\n" "$CLR_BOLD" "$CLR_RESET"
-    
     local menu_items=()
     for key in "${ORDERED_KEYS[@]}"; do
         IFS='|' read -r name _ _ <<< "${TOOLS[$key]}"
@@ -83,13 +87,10 @@ run_interactive() {
 
     PS3=$'\nSelect a toolchain to install: '
     select opt in "${menu_items[@]}"; do
-        if [[ "$REPLY" -ge 1 && "$REPLY" -le "${#ORDERED_KEYS[@]}" ]]; then
-            local selected_key="${ORDERED_KEYS[$((REPLY-1))]}"
-            install_tool "$selected_key"
+        if [[ "$REPLY" =~ ^[0-9]+$ ]] && (( REPLY >= 1 && REPLY <= ${#ORDERED_KEYS[@]} )); then
+            install_tool "${ORDERED_KEYS[$((REPLY-1))]}"
         elif [[ "$opt" == "All Toolchains" ]]; then
-            for key in "${ORDERED_KEYS[@]}"; do
-                install_tool "$key"
-            done
+            for key in "${ORDERED_KEYS[@]}"; do install_tool "$key"; done
             break
         elif [[ "$opt" == "Quit" ]]; then
             log_info "Exiting."
@@ -106,9 +107,7 @@ if [[ $# -eq 0 ]]; then
 else
     for arg in "$@"; do
         if [[ "$arg" == "--all" || "$arg" == "-a" ]]; then
-            for key in "${ORDERED_KEYS[@]}"; do
-                install_tool "$key"
-            done
+            for key in "${ORDERED_KEYS[@]}"; do install_tool "$key"; done
         else
             install_tool "$arg"
         fi

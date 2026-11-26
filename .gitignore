@@ -4,3 +4,7 @@ _tmp*
 .gemini/
 GEMINI.md
 
+*.old~
+*.wip
+*.old~
+*.wip

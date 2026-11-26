@@ -1,8 +1,25 @@
 #!/usr/bin/env bash
+# Requires Bash 5.2+
+set -euo pipefail
+
+# ANSI color codes
+readonly CLR_RESET=$'\e[0m'
+readonly CLR_BOLD=$'\e[1m'
+readonly CLR_CYAN=$'\e[36m'
+readonly CLR_GREEN=$'\e[32m'
+readonly CLR_YELLOW=$'\e[33m'
+readonly CLR_RED=$'\e[31m'
+
+
+log_info()    { printf "${CLR_CYAN}[INFO]${CLR_RESET} %s\n" "$*"; }
+log_success() { printf "${CLR_GREEN}[OK]${CLR_RESET} %s\n" "$*"; }
+log_warn()    { printf "${CLR_YELLOW}[WARN]${CLR_RESET} %s\n" "$*"; }
+log_error()   { printf "${CLR_RED}[ERROR]${CLR_RESET} %s\n" "$*" >&2; }
 
 # ==============================================================================
 # GLOBAL UTILITY: Function-Aware Usage and Error Handler
 # ==============================================================================
+
 usage() {
     local error_msg="$1"
 
@@ -27,6 +44,7 @@ usage() {
         return 0
     fi
 }
+
 
 
 ################################################################################
@@ -108,7 +126,9 @@ get_first_children ()
     zfs list -Ho name -d 1  $1 | awk -v parent=$1 '$1 != parent'
 }
 
-# Audit - first children of Boot Environment should have mountpoint=/
+# Audit - boot environments are families of clones from a common parent distro
+....,,,,,,,,,,,,,,,,,,,,,,,,,,,,,d as children of a common Boot Environment should have mountpoint=/
+# e.g boot environment arch ha
 #   for inheritence and canmount=off. Chechk that properties are inheriting
 
 get_second_children ()
@@ -150,70 +170,75 @@ zls_userprops ()
     zfs list -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint,$(paste -sd, "$_uniq_userprops")  "$@"
 }
 
-clean_mps ()
+clean_mp ()
 {
+# usage: clean_mp [-q|--quiet] <directory>
     local mp
-    for mp in "$@"; do
-        # 1. Verify directory exists
-        # 2. Verify nothing is mounted there (!_dev_mounted)
-        # 3. Verify tree contains only directories (_empty_dirtree)
-        # 4. Delete bottom-up strictly as empty directories
+    # 1. Verify directory exists
+    # 2. Verify nothing is mounted there (!_dev_mounted)
+    # 3. Verify tree contains only directories (_empty_dirtree)
+    # 4. Delete bottom-up strictly as empty directories
+
+    if [[ "$1" == "-q" || "$"1 == "--quiet"]]; then
+        mp="$2"
         if [[ -d "$mp" ]] && ! _dev_mounted "$mp" && _empty_dirtree "$mp"; then
             sudo find "$mp" -depth -type d -empty -delete
+        else
+            mp="$1"
         fi
-    done
+    else
+        [ ! -d "$mp" ] && echo "Error cleaning $mp: Not a directory" && return 1
+        _dev_mounted "$mp" && echo "Error cleaning $mp: Has device mounted" && return 2
+        ! _empty_dirtree "$mp" && echo "Error cleaning $mp: Contains non-directory items" && return 3
+        sudo find "$mp" -depth -type d -empty -delete
+    fi
 }
+
+
+################################################################################
+# Environmental variables default values                                       #
+################################################################################
+
+# Remember "0" = true
+REMOVE_EMPTY_DIRS="0" #true: check mountpoint for empty directories & remove
+FORCE_MOUNT="1" #false
+OVERLAY_MOUNT="0" #true
+
+# Not implemented yet
+#CHECK_MOUNT_USED="1" #false
 
 
 ################################################################################
 # Mount zfs datasets for offline access                                        #
 ################################################################################
 
-## These have been written for my boot-enviironemnet setup where I have universally
-# overlay=off; openZFS changed the default to overlay=on like other linux mount fns
-# in v 2.1.0. I need to consider changign my datasets behaviour.
-
-_zfs_mount_simple ()
+_zfsutil_mount ()
+# normally when using zfsutil we want to respect canmount=off, overlay=off mountpoint=none, mountpoint=legacy.
+# Additionally we clean emtpy directories/mountpoints
+# no special action requireed to mount canmount=off dataset with zfsutil
+# zfsutil will error if overlay=on and mountpoint directory not empty
+# if we call this utility function as part of a recursive function we don't want it to fail?
 {
     local ds="$1" mp="$2"
-    [ $REMOVE_EMPTY_DIRS ] && clean_mps "$mp"
+    ! _zfs_filesystem $ds && usage "Not mounting $ds: Not a zfs filesystem" && return 1
+    [ $MOUNT_OVERLAY ] && _overlay_off $ds && sudo zfs set overlay=on $ds && local overlay_changed="yes"
+    [ $REMOVE_EMPTY_DIRS ] && clean_mp "$mp" &>/dev/null
+    # clean_mp returns 1 - not a dir; 2 - device mounted at dir; 3 - dir contains not dir items (not empty)
+    [[ $? -eq 2 || $? -eq 3 ]] && _overlay_off $ds && echo "Not mounting $ds: $mp is not empty and overlay off, override with MOUNT_OVERLAY"
+    mp_zfsset= $(zfs list -Ho mountpoint $ds)
+    [[ $mp_zfsset == legacy ]] && local legacy_mount="yes" && MOUNTZFS="sudo mount -t zfs -o legacy" || MOUNTZFS="sudo mount -t zfs -o zfsutil"
+    [[ $mp_zfsset == none ]] && [[ -z $FORCE_MOUNT_NONE ]] && "Not mounting $ds: mountpoint=none, override with FORCE_MOUNT" && return 1
+    _canmount_off $ds && [ -z $FORCE_CANMOUNT_OFF ]] && "Not mounting $ds: overlay off and $mp not empty. Override with FORCE_MOUNT" && return 1
+
+    # do the mount finally                                                                                                                                 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn,            ,n                                                                                                                          
     sudo mkdir -p "$mp"
-    _mount_legacy "$ds" && sudo mount -t zfs "$ds" "$mp" || \
-      sudo mount -t zfs -o zfsutil "$ds" "$mp"
+    eval $MOUNTZFS && ( [[ -n $legacy_mount ]] && echo "Legacy mounted $ds at $mp" || "Zfsutil mounted $ds at $mp" ) || echo "A mount error occured"
+
+    # reset overlay property if it was changed
+    [[  -z $overlay_changed ]] && sudo set overlay=off $ds
 }
 
-_zfs_mount_force ()
-# mount one dataset to one directory respecting canmount off
-{
-    local ds="$1" mp="$2"
-    if _canmount_off "$ds" && [ ! "$FORCE_MOUNT" ]; then
-        echo "Skipping $ds: canmount=off" >&2
-        return 0
-    _zfs_mount_simple "$ds" "$mp"
-}
-
-_zfs_mount_overlay ()
-{
-    local ds="$1" mp="$2"
-    if _overlay_off $ds; then
-        if [ $MOUNT_OVERLAY ]; then
-            # unlike zfs mount command, mount -o zfsutil doesnot have overlay mount option
-            sudo zfs set overlay=on "$ds"
-            _zfs_mount_force "$ds" "$mp"
-            sudo zfs set overlay=off "$ds"
-        else
-            # test for and prevent error with non-empty dir tree
-            if $_empty_dirtree "$mp" && [ $REMOVE_EMTPY_DIRS ] || $_empty_dir "$mp"; then
-                _zfs_mount_force "$ds" "$mp"
-            else
-                echo "Not mounting $ds on non-empty directory tree $mp" >&2
-                return 0
-            fi
-        fi
-    else # overlay is on and we don't need to test for empty dirs
-        _zfs_mount_force "$ds" "$mp"
-    fi
-}
+alias zum='_zfsutil_mount'
 
 zunmount() {
     local arg mountpoint
@@ -260,7 +285,7 @@ zmount_recurse ()
     set_mp=$(zfs list -Ho mountpoint "$dataset")
     for child_ds in $(zfs list -Ho name -r "$dataset"); do
         child_setmp=$(zfs list -Ho mountpoint "$child_ds")
-        _zfs_mount_overlay "$child_ds" "${util_mp}${child_setmp#$set_mp}"
+        _zfsutil_mount "$child_ds" "${util_mp}${child_setmp#$set_mp}"
     done
 }
 

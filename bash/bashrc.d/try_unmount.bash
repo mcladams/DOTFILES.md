@@ -131,3 +131,6 @@ try_unmount() {
 
     return 1
 }
+
+# 7. Completion
+complete -o filenames -o nospace -F _complete_media_prefix try_unmount

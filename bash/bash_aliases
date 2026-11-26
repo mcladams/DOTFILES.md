@@ -1,230 +1,222 @@
-#!/bin/bash
+# ~/dotfiles/bash_aliases — Sourced by ~/.bashrc (permissions: 0644)
 
-# Sourced by ~/.bashrc
-
-# TO-DOs: by HUMANS or AGENTS
-# FUNCTIONS: modify functions manage errors and align with policy below
-    # functions to have informative descriptive name (optional short alias)
-    # functions need basic usage statement provided on user input error
-    # user mike does not requre passwd for sudo which can be used with caution
-    # manage risk of destructive actions by using some of the below methods
-      # - Programmtic checks within the script for correct application
-      # - y/n prompt for the user to confirm before execution
-      # - reqruires the user to use an argument -f | --force option
-      # - have a -n | --no-action | --dry-run option to simulate effect
-      # - no autoloading in bash_aliases - remove to a manually sourced script
-      # - zfs snapshot before the execution
-# TODO-MIKE: zfs snapshot policy, rollback, automatic expiring temproary snaps
-
-
-#### disk usage ####
+#### Disk Usage ####
 alias du2='du -xchd2'
-dua() { du -achd1 $@ | sort -h; }
-dus() { sudo du -xchd1 $@ | sort -h; }
+dua() { du -achd1 "$@" | sort -h; }
+dus() { sudo du -xchd1 "$@" | sort -h; }
 
-
-#### other aliases
+#### Block & Hardware Inspection ####
 alias lsbo='lsblk -o name,size,fstype,label,uuid,partuuid,mountpoints'
-
-#### general functions
-# list user functions defined
-# alternatively 'compgen -A function'
-alias flist='declare -F |cut -d" " -f3 | egrep -v "^_"'
+alias flist='declare -F | cut -d" " -f3 | grep -Ev "^_"'
 alias fdef='declare -f'
 
 lsiommu() {
-# lsiommu: list members of iommu groups
     shopt -s nullglob
-    for g in $(find /sys/kernel/iommu_groups/* -maxdepth 0 -type d | sort -V); do
+    local g d
+    for g in $(find /sys/kernel/iommu_groups/* -maxdepth 0 -type d 2>/dev/null | sort -V); do
         echo "IOMMU Group ${g##*/}:"
-        for d in $g/devices/*; do
-            echo -e "\t$(lspci -nns ${d##*/})"
-        done;
-    done;
+        for d in "$g"/devices/*; do
+            echo -e "\t$(lspci -nns "${d##*/}")"
+        done
+    done
     shopt -u nullglob
 }
 
-#### repace spaces with underscore ####
+#### Safe Filename Space-to-Underscore Renamer ####
+# Replaces spaces with underscores in filenames (depth-first) with dry-run support
 underscore() {
-#    if [ $1 ]; then maxd=$1; else maxd=20; fi
-    for i in {1..18}; do
-        find ./ -mindepth $i -maxdepth $i -regex '.*[ ].*' -print0 | xargs -0 sed 's/[ ]/_/g'
+    local dry_run=0 max_depth=18 target_dir="."
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -n|--dry-run|--no-action) dry_run=1; shift ;;
+            -d|--depth) max_depth="$2"; shift 2 ;;
+            -h|--help)
+                echo "Usage: underscore [-n|--dry-run] [-d|--depth N] [directory]"
+                return 0 ;;
+            *) target_dir="$1"; shift ;;
+        esac
     done
+
+    local path dir base new_base
+    while IFS= read -r -d '' path; do
+        dir="$(dirname "$path")"
+        base="$(basename "$path")"
+        new_base="${base// /_}"
+        if [[ "$base" != "$new_base" ]]; then
+            if (( dry_run )); then
+                echo "[DRY-RUN] mv -n '$path' '$dir/$new_base'"
+            else
+                mv -vn "$path" "$dir/$new_base"
+            fi
+        fi
+    done < <(find "$target_dir" -depth -mindepth 1 -maxdepth "$max_depth" -name "* *" -print0)
 }
 
-
-#### rsync ####
-
-# safe block copy for userdata - only overwrite older and back them up once
+#### Copy & Rsync Helpers ####
 alias cps='cp -a --reflink=auto --backup=simple --update=older'
 
-rsync_copyover() { rsync -hh --info=stats1,progress2 --modify-window=1 -aHAX "$@"; }
+rsync_copyover() {
+    [[ $# -lt 2 ]] && { echo "Usage: rsync_copyover <src>... <dest>" >&2; return 1; }
+    rsync -hh --info=stats1,progress2 --modify-window=1 -aHAX "$@"
+}
 alias rs_cp='rsync_copyover'
 
-rsync_update() { rsync -hh --info=stats1,progress2 --modify-window=1 -aHAX --update "$@"; }
+rsync_update() {
+    [[ $# -lt 2 ]] && { echo "Usage: rsync_update <src>... <dest>" >&2; return 1; }
+    rsync -hh --info=stats1,progress2 --modify-window=1 -aHAX --update "$@"
+}
 alias rs_up='rsync_update'
 
-rsync_mirror() { rsync -hh --info=stats1,progress2 --modify-window=1 -aHAX --delete "$@"; }
+# Destructive mirror (--delete): requires -f/--force or -n/--dry-run, or prompts y/n
+rsync_mirror() {
+    if [[ $# -lt 2 ]]; then
+        echo "Usage: rsync_mirror [-n|--dry-run] [-f|--force] <src>... <dest>" >&2
+        return 1
+    fi
+    local force=0 dry_run=0 args=()
+    for arg in "$@"; do
+        case "$arg" in
+            -f|--force) force=1 ;;
+            -n|--dry-run|--no-action) dry_run=1; args+=("--dry-run") ;;
+            *) args+=("$arg") ;;
+        esac
+    done
+
+    if (( ! force && ! dry_run )); then
+        read -r -p "rsync_mirror will DELETE extraneous files in destination. Proceed? [y/N] " reply
+        [[ ! "$reply" =~ ^[Yy]$ ]] && { echo "Aborted."; return 1; }
+    fi
+    rsync -hh --info=stats1,progress2 --modify-window=1 -aHAX --delete "${args[@]}"
+}
 alias rs_mir='rsync_mirror'
 
-rsysnc_system() {
-    # use for running system
-    echo 'exclude={"/boot/efi/*","/cdrom","/dev/*","/efi/*","/lost+found","/media/*","/mnt/*","/proc/*","/run/*","sys/*","/target","/tmp/*"}'
-    echo "waiting five secs" && sleep 5
-    rsync -hh -aHAX --info=stats1,progress2 --modify-window=1 --exclude={"/boot/efi/*","/cdrom","/dev/*","/efi/*","/lost+found","/media/*","/mnt/*","/proc/*","/run/*","/sys/*","/target","/tmp/*"} $@
+rsync_system() {
+    if [[ $# -lt 2 ]]; then
+        echo "Usage: rsync_system [-n|--dry-run] <src> <dest>" >&2
+        return 1
+    fi
+    local excludes=(
+        "/boot/efi/*" "/cdrom" "/dev/*" "/efi/*" "/lost+found"
+        "/media/*" "/mnt/*" "/proc/*" "/run/*" "/sys/*" "/target" "/tmp/*"
+    )
+    local exclude_flags=()
+    for ex in "${excludes[@]}"; do exclude_flags+=("--exclude=$ex"); done
+
+    echo "Excluding: ${excludes[*]}"
+    read -r -p "Run system rsync with args ($*)? [y/N] " reply
+    [[ ! "$reply" =~ ^[Yy]$ ]] && { echo "Aborted."; return 1; }
+
+    sudo rsync -hh -aHAX --info=stats1,progress2 --modify-window=1 "${exclude_flags[@]}" "$@"
 }
 
-#### filesystem utils
-
+#### Filesystem & Udisks Helpers ####
 mnt_disks() {
+    [[ $# -eq 0 ]] && { echo "Usage: mnt_disks <block-device>..." >&2; return 1; }
+    local disk part parts
     for disk in "$@"; do
         if [[ ! -b "$disk" ]]; then
             echo "Error: '$disk' is not a valid block device." >&2
             continue
         fi
-        
-        # Find all child partitions with a filesystem, ignoring raw/swap/zfs/luks
-        local parts
         parts=$(lsblk -p -r -n -o NAME,FSTYPE "$disk" 2>/dev/null | awk 'NF==2 && $2 !~ /^(swap|crypto_LUKS|LVM2_member|zfs_member)$/ {print $1}')
-        
         if [[ -z "$parts" ]]; then
             echo "Notice: No mountable partitions found on '$disk'."
             continue
         fi
-
         for part in $parts; do
             udisksctl mount -b "$part"
         done
     done
 }
 
-#### zfs list,mount,move ####
+#### ZFS Helpers ####
+is_zfs_dataset() {
+    [[ -z "${1:-}" ]] && { echo "Usage: is_zfs_dataset <dataset>" >&2; return 1; }
+    zfs list -Ho name "$1" &>/dev/null
+}
 
-# deprecated alias previously used
-# alias zm='sudo mount -t zfs -o zfsutil'
+zm() {
+    if [[ $# -ne 2 ]]; then
+        echo "Usage: zm <dataset> <mountpoint>" >&2
+        return 1
+    fi
+    if ! is_zfs_dataset "$1"; then
+        echo "Error: ZFS dataset $1 not found." >&2
+        return 1
+    elif  [ "$(zfs list -Ho canmount $1)" == "off" ]; then
+    	echo "Error: ZFS dataset $1 has canmount off." >&2
+    	return 1
+    fi
+    mkdir -p "$2" && sudo mount -t zfs -o zfsutil "$1" "$2"
+}
 
-# test if a zfs dataset usage :
-# is_zfs_dataset $1 && echo "Exists" || echo "Not found"
-is_zfs_dataset () { zfs list -Ho name | grep -qFx $1; }
-
-### Mounting with -o zfsutil does not change mountpoint zfs property stored
-# can be used repetively to mount one datset in more than one place
-# does not cause zed to record a zfs list history event
-### Mounting with -t zfs without zfs can only be done on mountpoint legacy datasets
-
-# -c causes creation of datasets and recursion not considerd
-# mount point alwasy created with mkdir -p
-
-zfs_mount_tree () {
-# WIP
-# usage short form arguments, datasets list, mountpoint
+zfs_mount_tree() {
+    local OPTIND opt CREATE="false" RECURSE="false" ALTROOT=""
     while getopts "rCR:" opt; do
         case "$opt" in
-            C)
-                CREATE="true"
-                ;;
-            r)
-                RECURSE="true"
-                ;;
-            R)
-                ALTROOT="$OPTARG"
-                ;;
+            C) CREATE="true" ;;
+            r) RECURSE="true" ;;
+            R) ALTROOT="$OPTARG" ;;
             *)
-                echo "Usage: $0 [-C] [-r] [-R <directory> ]"
-                echo "    Mount datasets temporarily. -c Create mising -r recurse -R alt Root"
-                exit 1
-                ;;
+                echo "Usage: zfs_mount_tree [-C] [-r] [-R <directory>] <dataset>..." >&2
+                return 1 ;;
         esac
     done
-    shift $((OPTIND -1))
-    echo "CREATE=$CREATE RECURSE=$RECURSE ALTROOT=$ALTROOT"
-    echo "1: $1 2: $2 3: $3 4: $4"
+    shift $((OPTIND - 1))
+    echo "CREATE=$CREATE RECURSE=$RECURSE ALTROOT=$ALTROOT | Args: $*"
+    
 }
-
-zm (){
-    # zfs list -Ho name | grep -qFx "$1" && echo "Exists" || echo "Not found"
-    # create mountpoint
-    mkdir -p "$2"
-    sudo mount -t zfs -o zfsutil "$1" "$2"
-}
-
-
-
 
 alias zls='zfs list -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint'
 
 zlsm() {
-# zfs list mount - list datasets with canmount=on and/or currently mounted
-#    printf "NAME/tUSED/tREFER/tUSEDSNAP/tOVERLAY/tCANMOUNT/tMOUNTED/tMOUNTPOINT/n"
-    zfs list -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint $@ \
-      | grep -E -e '\(on|off\)[ ]+on'
+    zfs list -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint "$@" \
+        | awk 'NR==1 || $(NF-1)=="yes"'
 }
 
-
-# list we sort all snapshots  by size
 alias zsnap_large='zfs list -o used,name -t snapshot | sort -h | tail'
 
-# Unlock the GNOME login keyring manually from shell
-# I can't remember why I needed this but keep it
-# I think it was a manjaro distribution i put on an older laptop for someone with autologon
-# and a mediasserver / guest user
+#### Misc Utilities ####
 unlock-keyring() {
-    local SCRIPT_PATH="$HOME/bin/unlock.py"
-
-    if [[ ! -x "$SCRIPT_PATH" ]]; then
-        echo "Error: $SCRIPT_PATH not found or not executable."
+    local script_path="$HOME/bin/unlock.py"
+    if [[ ! -x "$script_path" ]]; then
+        echo "Error: $script_path not found or not executable." >&2
         return 1
     fi
-
-    if ! pgrep -u "$USER" gnome-keyring-daemon > /dev/null; then
+    if ! pgrep -u "$USER" gnome-keyring-daemon >/dev/null; then
         echo "Warning: gnome-keyring-daemon does not appear to be running." >&2
     fi
-
-    echo -n "Enter keyring password: "
-    read -rs KEYRING_PASSWORD
+    local keyring_password
+    read -rsp "Enter keyring password: " keyring_password
     echo
-
-    echo "$KEYRING_PASSWORD" | "$SCRIPT_PATH"
-    local status=$?
-
-    if [[ $status -eq 0 ]]; then
+    if printf '%s\n' "$keyring_password" | "$script_path"; then
         echo "Keyring unlocked successfully."
     else
-        echo "Failed to unlock keyring. Check password or session state."
+        echo "Failed to unlock keyring." >&2
+        return 1
     fi
-
-    unset KEYRING_PASSWORD
 }
 
-
-# gemini function allows copy-paste from gemini-cli.google/extensions install line in whole for agy
-# need to specify which gemini and full path in else section
-#gemini() { if [ "$1" = "extensions" ]; then shift 1; agy plugin "$@";  return; else gemini "$@"; fi; }
-
-
-read_hostid () 
-{ 
-    local arg;
-    [ -z "$1" ] && set /etc/hostid;
-    for arg in "$@";
-    do
-        od -tx4 -N4 -An "$arg";
+read_hostid() {
+    local arg
+    [[ $# -eq 0 ]] && set -- /etc/hostid
+    for arg in "$@"; do
+        [[ -r "$arg" ]] && od -tx4 -N4 -An "$arg" || echo "Cannot read $arg" >&2
     done
 }
 
-
-find_index () 
-{ 
-    local -n array_ref=$1;
-    local search_val=$2;
-    for i in "${!array_ref[@]}";
-    do
+find_index() {
+    if [[ $# -ne 2 ]]; then
+        echo "Usage: find_index <array_name> <search_val>" >&2
+        return 1
+    fi
+    local -n array_ref="$1"
+    local search_val="$2" i
+    for i in "${!array_ref[@]}"; do
         if [[ "${array_ref[$i]}" == "$search_val" ]]; then
-            echo "$i";
-            return 0;
-        fi;
-    done;
+            echo "$i"
+            return 0
+        fi
+    done
     return 1
 }
-
-#alias gemini='node /home/mike/src/mcladams/gemini-cli/scripts/start.js'
