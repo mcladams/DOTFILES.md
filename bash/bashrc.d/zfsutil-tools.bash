@@ -550,35 +550,31 @@ zfs_BE_automount ()
 # Check mounted zfs datasets for inconsistencies                               #
 ################################################################################
 
-zcheck_canmountoff() {
-    local tmp_file
-    tmp_file=$(mktemp /tmp/canmountoff.XXXXXX) || return 1
-    trap 'rm -f "$tmp_file"' RETURN
+zcheck_canmountoff ()
+# usage: zcheck_canmountoff [-r] [-d depth] [dataset...]  (list mounted canmount=off filesystems, offer to unmount)
+{
+    local out ds canmount mounted overlay t answer
+    local -a rows=() hits=()
+    # canmount only exists on filesystems, so -t filesystem is deliberate here.
+    out=$(zfs list -H -t filesystem -o name,canmount,mounted,overlay "$@") || return 1
+    while IFS=$'\t' read -r ds canmount mounted overlay; do
+        [[ "$canmount" == "off" && "$mounted" == "yes" ]] || continue
+        hits+=("$ds")
+        while IFS= read -r t; do
+            printf -v t '%b' "$t"
+            rows+=("$ds"$'\t'"$t"$'\t'"$overlay")
+        done < <(findmnt -rn -o TARGET -S "$ds")
+    done <<<"$out"
 
-    # Batch read active mounts with canmount property in a single pass
-    while IFS=$'\t' read -r ds mp canmount overlay; do
-        if [[ "$canmount" == "off" ]]; then
-            printf "%s\t%s\t%s\t%s\n" "$ds" "$mp" "$overlay" "$canmount" >> "$tmp_file"
-        fi
-    done < <(
-        join -t $'\t' -1 1 -2 1 \
-            <(zfs mount | sort -k1,1) \
-            <(zfs list -Ho name,canmount,overlay -t filesystem | sort -k1,1)
-    )
-
-    if [[ ! -s "$tmp_file" ]]; then
+    if (( ! ${#hits[@]} )); then
         echo "No mounted ZFS datasets with canmount=off."
         return 0
     fi
-
-    column -t -N "NAME,ACTUAL_MOUNT,OVERLAY,CANMOUNT" "$tmp_file"
-    read -r -p "Attempt to unmount these datasets? [y/N] " reply
-    if [[ "$reply" =~ ^[Yy]$ ]]; then
-        while IFS=$'\t' read -r ds mp _; do
-            echo "Unmounting: $ds from $mp"
-            sudo zfs unmount "$ds" 2>/dev/null || sudo umount -l "$mp"
-        done < "$tmp_file"
-    fi
+    { printf 'NAME\tMOUNTED_AT\tOVERLAY\n'; printf '%s\n' "${rows[@]}"; } | column -t -s $'\t'
+    [[ -t 0 ]] || return 0
+    read -r -p "Unmount these datasets? [y/N] " answer
+    [[ "$answer" == [Yy] ]] || return 0
+    zunmount "${hits[@]}"
 }
 
 
