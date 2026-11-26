@@ -65,53 +65,74 @@ OVERLAY_MOUNT="0" #true
 ################################################################################
 
 _empty_dir ()
+# usage: _empty_dir <dir>  (true if dir exists, is readable and has no entries)
 {
-    local target="${1:?Error: missing directory path}"
-    [[ -d "$target" && -r "$target" ]] || return 1
-    # Returns 0 if empty, 1 if populated (no command substitution subshell needed)
-    find "$target" -mindepth 1 -maxdepth 1 -exec false {} + -quit 2>/dev/null
+    [[ -n "${1:-}" ]] || { echo "${FUNCNAME[0]}: missing directory path" >&2; return 2; }
+    [[ -d "$1" && -r "$1" ]] || return 1
+    # find exits non-zero if 'false' ran on any entry
+    find "$1" -mindepth 1 -maxdepth 1 -exec false {} + -quit 2>/dev/null
 }
 
 _empty_dirtree ()
+# usage: _empty_dirtree <dir>  (true if the tree holds only directories, on dir's own filesystem)
 {
-    local target="${1:?Error: missing directory path}"
-    [[ -d "$target" && -r "$target" ]] || return 1
-    # Returns 0 if tree contains only directories, 1 if any non-directory exists
-    find "$target" -mindepth 1 ! -type d -exec false {} + -quit 2>/dev/null
+    [[ -n "${1:-}" ]] || { echo "${FUNCNAME[0]}: missing directory path" >&2; return 2; }
+    [[ -d "$1" && -r "$1" ]] || return 1
+    find "$1" -xdev -mindepth 1 ! -type d -exec false {} + -quit 2>/dev/null
+}
+
+_mounted_under ()
+# usage: _mounted_under <dir>  (true if anything is mounted at or below dir)
+{
+    [[ -n "${1:-}" ]] || { echo "${FUNCNAME[0]}: missing directory path" >&2; return 2; }
+    local dir target
+    dir=$(realpath -m -- "$1") || return 2
+    while IFS= read -r target; do
+        printf -v target '%b' "$target"     # findmnt -r escapes blanks as \x20
+        [[ "$target" == "$dir" || "$target" == "$dir"/* ]] && return 0
+    done < <(findmnt -rn -o TARGET)
+    return 1
 }
 
 _dev_mounted ()
+# usage: _dev_mounted <dir>  (true if dir is a mountpoint; sets global device_mounted to its source)
 {
-    local target="${1:?Error: missing mountpoint path}"
-    # Declare global output variable explicitly; -f restricts to top mount
+    [[ -n "${1:-}" ]] || { echo "${FUNCNAME[0]}: missing mountpoint path" >&2; return 2; }
     declare -g device_mounted
-    device_mounted=$(findmnt -n -f -M "$target" -o SOURCE 2>/dev/null)
+    # -f restricts to the top mount
+    device_mounted=$(findmnt -n -f -M "$1" -o SOURCE 2>/dev/null)
     [[ -n "$device_mounted" ]]
 }
 
-_zfs_filesystem ()
+_zfs_prop ()
+# usage: _zfs_prop <property> <dataset>  (prints the raw value)
 {
-    local dataset="${1:?Error: missing ZFS dataset name}"
-    # Restricted strictly to ZFS filesystems (excludes zvols and snapshots)
-    zfs list -H -t filesystem -o name "$dataset" &>/dev/null
+    zfs get -H -p -o value "$1" "$2"
+}
+
+_zfs_filesystem ()
+# usage: _zfs_filesystem <dataset>  (true for filesystems; false for volumes, snapshots, missing)
+{
+    [[ -n "${1:-}" ]] || { echo "${FUNCNAME[0]}: missing ZFS dataset name" >&2; return 2; }
+    zfs list -H -t filesystem -o name "$1" &>/dev/null
 }
 
 _mount_legacy ()
 {
-    local dataset="${1:?Error: missing ZFS dataset name}"
-    [[ "$(zfs get -H -o value mountpoint "$dataset" 2>/dev/null)" == "legacy" ]]
+    [[ -n "${1:-}" ]] || { echo "${FUNCNAME[0]}: missing ZFS dataset name" >&2; return 2; }
+    [[ "$(_zfs_prop mountpoint "$1" 2>/dev/null)" == "legacy" ]]
 }
 
 _canmount_off ()
 {
-    local dataset="${1:?Error: missing ZFS dataset name}"
-    [[ "$(zfs get -H -o value canmount "$dataset" 2>/dev/null)" == "off" ]]
+    [[ -n "${1:-}" ]] || { echo "${FUNCNAME[0]}: missing ZFS dataset name" >&2; return 2; }
+    [[ "$(_zfs_prop canmount "$1" 2>/dev/null)" == "off" ]]
 }
 
 _overlay_off ()
 {
-    local dataset="${1:?Error: missing ZFS dataset name}"
-    [[ "$(zfs get -H -o value overlay "$dataset" 2>/dev/null)" == "off" ]]
+    [[ -n "${1:-}" ]] || { echo "${FUNCNAME[0]}: missing ZFS dataset name" >&2; return 2; }
+    [[ "$(_zfs_prop overlay "$1" 2>/dev/null)" == "off" ]]
 }
 
 
@@ -223,27 +244,26 @@ zls_userprops ()
 }
 
 clean_mp ()
+# usage: clean_mp [-q|--quiet] <directory>  (delete a tree of empty directories, the directory included)
+# returns 1 not a directory, 2 something mounted at or below it, 3 contains non-directories
 {
-# usage: clean_mp [-q|--quiet] <directory>
-    local mp
-    # 1. Verify directory exists
-    # 2. Verify nothing is mounted there (!_dev_mounted)
-    # 3. Verify tree contains only directories (_empty_dirtree)
-    # 4. Delete bottom-up strictly as empty directories
-
-    if [[ "$1" == "-q" || "$1" == "--quiet" ]]; then
-        mp="$2"
-        if [[ -d "$mp" ]] && ! _dev_mounted "$mp" && _empty_dirtree "$mp"; then
-            sudo find "$mp" -depth -type d -empty -delete
-        else
-            mp="$1"
-        fi
-    else
-        [ ! -d "$mp" ] && echo "Error cleaning $mp: Not a directory" && return 1
-        _dev_mounted "$mp" && echo "Error cleaning $mp: Has device mounted" && return 2
-        ! _empty_dirtree "$mp" && echo "Error cleaning $mp: Contains non-directory items" && return 3
-        sudo find "$mp" -depth -type d -empty -delete
+    local quiet=0 mp msg="" rc=0
+    if [[ "${1:-}" == "-q" || "${1:-}" == "--quiet" ]]; then quiet=1; shift; fi
+    mp="${1:-}"
+    if [[ -z "$mp" ]]; then
+        msg="usage: clean_mp [-q|--quiet] <directory>"; rc=1
+    elif [[ ! -d "$mp" ]]; then
+        msg="clean_mp: $mp: not a directory"; rc=1
+    elif _mounted_under "$mp"; then
+        msg="clean_mp: $mp: has a filesystem mounted at or below it"; rc=2
+    elif ! _empty_dirtree "$mp"; then
+        msg="clean_mp: $mp: contains non-directory items"; rc=3
     fi
+    if (( rc )); then
+        (( quiet )) || echo "$msg" >&2
+        return "$rc"
+    fi
+    sudo find "$mp" -xdev -depth -type d -empty -delete
 }
 
 
