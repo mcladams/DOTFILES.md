@@ -121,8 +121,15 @@ _overlay_off ()
 ################################################################################
 
 get_first_children ()
+# usage: get_first_children <dataset>...  (direct child filesystems and volumes of each dataset)
 {
-    zfs list -Ho name -d 1  $1 | awk -v parent=$1 '$1 != parent'
+    (( $# )) || { echo "usage: get_first_children <dataset>..." >&2; return 2; }
+    local ds out rc=0
+    for ds in "$@"; do
+        out=$(zfs list -H -o name -d 1 -t filesystem,volume -- "$ds") || { rc=1; continue; }
+        grep -vxF -e "$ds" <<<"$out"
+    done
+    return "$rc"
 }
 
 # Audit - boot environments are families of clones from a common parent distro,
@@ -130,22 +137,43 @@ get_first_children ()
 # and canmount=off. Check that properties are inheriting.
 
 get_second_children ()
+# usage: get_second_children <dataset>...  (grandchildren of each dataset)
 {
-    for first_child in $(get_first_children $1)
-    do
-        get_first_children $first_child
-    done
+    (( $# )) || { echo "usage: get_second_children <dataset>..." >&2; return 2; }
+    local -a firsts
+    mapfile -t firsts < <(get_first_children "$@") || return
+    (( ${#firsts[@]} )) || return 0
+    get_first_children "${firsts[@]}"
 }
 
 get_bootsets ()
-# these have mountpoint / and canmount=noautok, returns a linebreak separated list
-# in future willl all be {$BOOTPOOL}/BE/{$DISTRO}/{$INSTANCE}
+# usage: get_bootsets [-d depth] [pool|dataset...]  (boot environments: canmount=noauto and mountpoint=/, altroot-aware)
+# in future will all be {$BOOTPOOL}/BE/{$DISTRO}/{$INSTANCE}
 {
-    zfs list -Ho name,canmount,mountpoint "$@" | awk '$2=="noauto" && $3=="/" { print $1 }'
+    local out name canmount mp pool altroot
+    local -A altroots=()
+    # Boot environments are always filesystems, so -t filesystem is deliberate here.
+    out=$(zfs list -H -r -t filesystem -o name,canmount,mountpoint "$@") || return
+    [[ -n "$out" ]] || return 0
+    while IFS=$'\t' read -r name canmount mp; do
+        [[ "$canmount" == "noauto" ]] || continue
+        pool="${name%%/*}"
+        if [[ -z "${altroots[$pool]+set}" ]]; then
+            altroots[$pool]=$(zpool get -H -o value altroot "$pool") || return
+        fi
+        altroot="${altroots[$pool]}"
+        [[ "$altroot" == "-" ]] && altroot=""
+        # With an altroot, zfs reports mountpoint=/ as the altroot itself.
+        [[ "$mp" == "${altroot:-/}" ]] && printf '%s\n' "$name"
+    done <<<"$out"
+    return 0
 }
 
 _bootsets ()
+# usage: _bootsets [get_bootsets args]  (sets global array 'bootsets')
 {
+    declare -ga bootsets
+    # shellcheck disable=SC2034  # output variable for the caller
     mapfile -t bootsets < <(get_bootsets "$@")
 }
 
