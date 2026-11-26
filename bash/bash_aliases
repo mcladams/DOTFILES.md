@@ -135,37 +135,7 @@ is_zfs_dataset() {
     zfs list -Ho name "$1" &>/dev/null
 }
 
-zm() {
-    if [[ $# -ne 2 ]]; then
-        echo "Usage: zm <dataset> <mountpoint>" >&2
-        return 1
-    fi
-    if ! is_zfs_dataset "$1"; then
-        echo "Error: ZFS dataset $1 not found." >&2
-        return 1
-    elif  [ "$(zfs list -Ho canmount $1)" == "off" ]; then
-    	echo "Error: ZFS dataset $1 has canmount off." >&2
-    	return 1
-    fi
-    mkdir -p "$2" && sudo mount -t zfs -o zfsutil "$1" "$2"
-}
-
-zfs_mount_tree() {
-    local OPTIND opt CREATE="false" RECURSE="false" ALTROOT=""
-    while getopts "rCR:" opt; do
-        case "$opt" in
-            C) CREATE="true" ;;
-            r) RECURSE="true" ;;
-            R) ALTROOT="$OPTARG" ;;
-            *)
-                echo "Usage: zfs_mount_tree [-C] [-r] [-R <directory>] <dataset>..." >&2
-                return 1 ;;
-        esac
-    done
-    shift $((OPTIND - 1))
-    echo "CREATE=$CREATE RECURSE=$RECURSE ALTROOT=$ALTROOT | Args: $*"
-    
-}
+# zm and zfs_mount_tree live in bashrc.d/zfsutil-tools.bash
 
 alias zls='zfs list -o name,used,referenced,usedsnap,overlay,canmount,mounted,mountpoint'
 

@@ -47,20 +47,6 @@ usage() {
 
 
 ################################################################################
-# Environmental variables default values                                       #
-################################################################################
-
-# Remember "0" = true
-REMOVE_EMPTY_DIRS="0" #true: check mountpoint for empty directories & remove
-FORCE_MOUNT="1" #false
-OVERLAY_MOUNT="0" #true
-
-# Not implemented yet
-#CHECK_MOUNT_USED="1" #false
-
-
-
-################################################################################
 # Predicate functions (0 = true, 1 = false)                                    #
 ################################################################################
 
@@ -268,49 +254,198 @@ clean_mp ()
 
 
 ################################################################################
-# Environmental variables default values                                       #
-################################################################################
-
-# Remember "0" = true
-REMOVE_EMPTY_DIRS="0" #true: check mountpoint for empty directories & remove
-FORCE_MOUNT="1" #false
-OVERLAY_MOUNT="0" #true
-
-# Not implemented yet
-#CHECK_MOUNT_USED="1" #false
-
-
-################################################################################
 # Mount zfs datasets for offline access                                        #
 ################################################################################
 
-_zfsutil_mount ()
-# normally when using zfsutil we want to respect canmount=off, overlay=off mountpoint=none, mountpoint=legacy.
-# Additionally we clean emtpy directories/mountpoints
-# no special action requireed to mount canmount=off dataset with zfsutil
-# zfsutil will error if overlay=on and mountpoint directory not empty
-# if we call this utility function as part of a recursive function we don't want it to fail?
+_pool_altroot ()
+# usage: _pool_altroot <pool>  (prints the pool's altroot, empty if none)
 {
-    local ds="$1" mp="$2"
-    ! _zfs_filesystem $ds && usage "Not mounting $ds: Not a zfs filesystem" && return 1
-    [ $MOUNT_OVERLAY ] && _overlay_off $ds && sudo zfs set overlay=on $ds && local overlay_changed="yes"
-    [ $REMOVE_EMPTY_DIRS ] && clean_mp "$mp" &>/dev/null
-    # clean_mp returns 1 - not a dir; 2 - device mounted at dir; 3 - dir contains not dir items (not empty)
-    [[ $? -eq 2 || $? -eq 3 ]] && _overlay_off $ds && echo "Not mounting $ds: $mp is not empty and overlay off, override with MOUNT_OVERLAY"
-    mp_zfsset= $(zfs list -Ho mountpoint $ds)
-    [[ $mp_zfsset == legacy ]] && local legacy_mount="yes" && MOUNTZFS="sudo mount -t zfs -o legacy" || MOUNTZFS="sudo mount -t zfs -o zfsutil"
-    [[ $mp_zfsset == none ]] && [[ -z $FORCE_MOUNT_NONE ]] && "Not mounting $ds: mountpoint=none, override with FORCE_MOUNT" && return 1
-    _canmount_off $ds && [[ -z $FORCE_CANMOUNT_OFF ]] && "Not mounting $ds: overlay off and $mp not empty. Override with FORCE_MOUNT" && return 1
-
-    # do the mount finally                                                                                                                                 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn,            ,n                                                                                                                          
-    sudo mkdir -p "$mp"
-    eval $MOUNTZFS && ( [[ -n $legacy_mount ]] && echo "Legacy mounted $ds at $mp" || "Zfsutil mounted $ds at $mp" ) || echo "A mount error occured"
-
-    # reset overlay property if it was changed
-    [[  -z $overlay_changed ]] && sudo set overlay=off $ds
+    local ar
+    ar=$(zpool get -H -o value altroot "$1") || return
+    [[ "$ar" == "-" ]] && ar=""
+    printf '%s\n' "$ar"
 }
 
-alias zum='_zfsutil_mount'
+_zfsutil_mount ()
+# usage: _zfsutil_mount [-n] [-C] [-f] [-O] <dataset> <target>
+#   -n dry run, -C create target, -f also mount canmount=off and mountpoint=none,
+#   -O if overlay=off and target is not empty, set overlay=on for the mount, then restore it.
+# Uses 'mount -o zfsutil', or plain 'mount' for mountpoint=legacy. Returns 3 when skipped by policy.
+{
+    local OPTIND opt dry=0 create=0 force=0 overlay=0
+    while getopts ":nCfO" opt; do
+        case "$opt" in
+            n) dry=1 ;;
+            C) create=1 ;;
+            f) force=1 ;;
+            O) overlay=1 ;;
+            *) echo "usage: ${FUNCNAME[0]} [-n] [-C] [-f] [-O] <dataset> <target>" >&2; return 2 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    if (( $# != 2 )) || [[ -z "$1" || -z "$2" ]]; then
+        echo "usage: ${FUNCNAME[0]} [-n] [-C] [-f] [-O] <dataset> <target>" >&2
+        return 2
+    fi
+
+    local ds="$1" target="$2" out prop value source canmount="" mp="" ov="" ov_src=""
+    _zfs_filesystem "$ds" || { echo "$ds: not a ZFS filesystem" >&2; return 1; }
+    out=$(zfs get -H -p -o property,value,source canmount,mountpoint,overlay "$ds") || return 1
+    while IFS=$'\t' read -r prop value source; do
+        case "$prop" in
+            canmount)   canmount="$value" ;;
+            mountpoint) mp="$value" ;;
+            overlay)    ov="$value"; ov_src="$source" ;;
+        esac
+    done <<<"$out"
+
+    if (( ! force )); then
+        if [[ "$canmount" == "off" ]]; then
+            echo "Skipping $ds: canmount=off (use -f)" >&2; return 3
+        elif [[ "$mp" == "none" ]]; then
+            echo "Skipping $ds: mountpoint=none (use -f)" >&2; return 3
+        fi
+    fi
+
+    if _dev_mounted "$target" && [[ "$device_mounted" == "$ds" ]]; then
+        echo "$ds already mounted at $target"
+        return 0
+    fi
+
+    local -a cmd=(sudo mount -t zfs)
+    [[ "$mp" == "legacy" ]] || cmd+=(-o zfsutil)
+    cmd+=(-- "$ds" "$target")
+
+    local set_overlay=0
+    if [[ -d "$target" ]] && ! _empty_dir "$target" && [[ "$ov" == "off" ]]; then
+        if (( ! overlay )); then
+            echo "Not mounting $ds: overlay=off and $target is not empty (use -O, or clean_mp if it holds only empty directories)" >&2
+            return 1
+        fi
+        set_overlay=1
+    fi
+
+    if (( dry )); then
+        [[ -d "$target" ]] || { (( create )) && printf 'sudo mkdir -p -- %q\n' "$target"; }
+        (( set_overlay )) && printf 'sudo zfs set overlay=on %q\n' "$ds"
+        printf '%q ' "${cmd[@]}"; echo
+        return 0
+    fi
+
+    if [[ ! -d "$target" ]]; then
+        if (( create )); then
+            sudo mkdir -p -- "$target" || return 1
+        else
+            echo "Not mounting $ds: $target does not exist (use -C)" >&2
+            return 1
+        fi
+    fi
+
+    if (( set_overlay )); then
+        sudo zfs set overlay=on "$ds" || return 1
+    fi
+    local rc=0
+    "${cmd[@]}" || rc=1
+    if (( set_overlay )); then
+        case "$ov_src" in
+            local)      sudo zfs set overlay=off "$ds" ;;
+            received)   sudo zfs inherit -S overlay "$ds" ;;
+            *)          sudo zfs inherit overlay "$ds" ;;
+        esac || echo "Warning: could not restore overlay=off on $ds" >&2
+    fi
+    (( rc == 0 )) && echo "Mounted $ds at $target"
+    return "$rc"
+}
+
+zm ()
+# usage: zm <dataset> <mountpoint>  (mount one filesystem anywhere, creating the directory)
+{
+    if (( $# != 2 )); then
+        echo "usage: zm <dataset> <mountpoint>" >&2
+        return 2
+    fi
+    _zfsutil_mount -C -- "$1" "$2"
+}
+
+zfs_mount_tree ()
+# usage: zfs_mount_tree [-n] [-r] [-C] [-f] [-O] [-R altroot] <dataset>...
+#   Mount filesystems at their own mountpoints, or under altroot like 'zpool import -R'.
+#   -r include descendants. Parents mount before children; legacy and none are skipped.
+#   -n -C -f -O are passed to _zfsutil_mount.
+{
+    local OPTIND opt recurse=0 altroot=""
+    local -a pass=()
+    while getopts ":nrCfOR:" opt; do
+        case "$opt" in
+            r) recurse=1 ;;
+            R) altroot="${OPTARG%/}" ;;
+            n|C|f|O) pass+=("-$opt") ;;
+            *) echo "usage: zfs_mount_tree [-n] [-r] [-C] [-f] [-O] [-R altroot] <dataset>..." >&2; return 2 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    (( $# )) || { echo "usage: zfs_mount_tree [-n] [-r] [-C] [-f] [-O] [-R altroot] <dataset>..." >&2; return 2; }
+    if [[ -n "$altroot" && "$altroot" != /* ]]; then
+        echo "zfs_mount_tree: altroot must be an absolute path" >&2
+        return 2
+    fi
+
+    local -a list_args=(-H -t filesystem -o name,mountpoint)
+    (( recurse )) && list_args+=(-r)
+    local out ds mp pool pool_ar target
+    local -A altroots=()
+    out=$(zfs list "${list_args[@]}" "$@") || return 1
+
+    # Build "target<TAB>dataset" lines, then sort so parents precede children.
+    local -a plan=()
+    while IFS=$'\t' read -r ds mp; do
+        if [[ "$mp" == "legacy" || "$mp" == "none" ]]; then
+            echo "Skipping $ds: mountpoint=$mp" >&2
+            continue
+        fi
+        target="$mp"
+        if [[ -n "$altroot" ]]; then
+            pool="${ds%%/*}"
+            [[ -n "${altroots[$pool]+set}" ]] || altroots[$pool]=$(_pool_altroot "$pool") || return 1
+            pool_ar="${altroots[$pool]}"
+            # zfs reports mountpoints with the pool's own altroot prefixed; strip it first.
+            if [[ -n "$pool_ar" ]]; then
+                if [[ "$mp" == "$pool_ar" ]]; then mp="/"
+                elif [[ "$mp" == "$pool_ar"/* ]]; then mp="${mp#"$pool_ar"}"
+                fi
+            fi
+            target="${altroot}${mp}"
+            [[ "$mp" == "/" ]] && target="${altroot:-/}"
+        fi
+        plan+=("$target"$'\t'"$ds")
+    done <<<"$out"
+    (( ${#plan[@]} )) || return 0
+
+    local rc=0 r t
+    local -a failed=()
+    local -A used=()
+    while IFS=$'\t' read -r target ds; do
+        for t in "${failed[@]}"; do
+            if [[ "$target" == "$t" || "$target" == "$t"/* ]]; then
+                echo "Skipping $ds: parent mount at $t failed" >&2
+                continue 2
+            fi
+        done
+        if [[ -n "${used[$target]+set}" ]]; then
+            echo "Skipping $ds: $target already used by ${used[$target]} in this run" >&2
+            continue
+        fi
+        _zfsutil_mount "${pass[@]}" -- "$ds" "$target"
+        r=$?
+        if (( r == 0 )); then
+            used[$target]="$ds"
+        elif (( r != 3 )); then
+            rc=1
+            failed+=("$target")
+        fi
+    done < <(printf '%s\n' "${plan[@]}" | LC_ALL=C sort -t $'\t' -k1,1)
+    return "$rc"
+}
 
 zunmount() {
     local arg mountpoint
@@ -342,35 +477,30 @@ zunmount() {
 }
 
 
-zmount_recurse ()
-# Mount dataset and children recursively to given utility mountpoint
-{
-    local dataset="$1" util_mp="$2"
-    local mount_source set_mp child_ds child_setmp
-
-    mount_source=$(zfs get -rH -o source -t filesystem mountpoint -r "$dataset" | tail -n +2 | awk '{ print $1 }' | uniq)
-    if [[ "$mount_source" != "inherited" && -n "$mount_source" ]]; then
-        echo "Error: child datasets must have mountpoint inheritance"
-        return 1
-    fi
-
-    set_mp=$(zfs list -Ho mountpoint "$dataset")
-    for child_ds in $(zfs list -Ho name -r "$dataset"); do
-        child_setmp=$(zfs list -Ho mountpoint "$child_ds")
-        _zfsutil_mount "$child_ds" "${util_mp}${child_setmp#$set_mp}"
-    done
-}
-
 zfs_BE_automount ()
-# Automount full ZFS boot environments ets recursively to determined automatic mountpoints
+# usage: zfs_BE_automount [-n] [-f] [-O] [-B basedir] [pool|dataset...]
+#   Mount each boot environment tree at <basedir>/<dataset name> (default /mnt/be).
 {
-    local bootenvs auto_mp
-    bootenvs= $(get_getbootsets "$@")
-    for be in $bootenvs; do
-        auto_mp=$(systemd-escape "$be")
-        echo -e "Mounting zfs filesystem tree for $be at $auto_mp... "
-        zmount_recurse "$be" "$auto_mp" && echo "Done" || echo "An error occured"
+    local OPTIND opt base="/mnt/be"
+    local -a pass=()
+    while getopts ":nfOB:" opt; do
+        case "$opt" in
+            B) base="${OPTARG%/}" ;;
+            n|f|O) pass+=("-$opt") ;;
+            *) echo "usage: zfs_BE_automount [-n] [-f] [-O] [-B basedir] [pool|dataset...]" >&2; return 2 ;;
+        esac
     done
+    shift $((OPTIND - 1))
+    [[ "$base" == /* ]] || { echo "zfs_BE_automount: basedir must be an absolute path" >&2; return 2; }
+
+    local out be rc=0
+    out=$(get_bootsets "$@") || return 1
+    [[ -n "$out" ]] || { echo "No boot environments found" >&2; return 1; }
+    while IFS= read -r be; do
+        echo "Mounting boot environment $be at $base/$be"
+        zfs_mount_tree "${pass[@]}" -r -C -R "$base/$be" "$be" || rc=1
+    done <<<"$out"
+    return "$rc"
 }
 
 
